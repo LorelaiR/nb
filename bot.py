@@ -1,5 +1,5 @@
 # ══════════════════════════════════════════════════════════════
-#  Booru aura — Change for attempted tag correction
+#  Booru bot — GitHub Actions build
 # ══════════════════════════════════════════════════════════════
 import io, os, re, glob, json, math, random, shutil, asyncio, tempfile, threading, time, traceback, subprocess
 import discord
@@ -7,7 +7,7 @@ from discord import app_commands
 from discord.ext import commands
 from curl_cffi import requests as cffi
 
-TOKEN       = "---"
+TOKEN       = os.environ["TOKEN"]
 MAX_ATTACH  = 10
 POOL        = 200
 DEFAULT_N   = 5
@@ -178,7 +178,7 @@ async def _rg_token():
                         {"User-Agent": UA_BOT, "Referer": REFERERS["redgifs"]})
     tok = json.loads(txt).get("token")
     if not tok: raise RuntimeError("redgifs token refused")
-    _rg.update(t=tok, exp=time.time() + 3000)
+    _rg.update(t=token if (token := tok) else tok, exp=time.time() + 3000)
     return tok
 
 RG_SYN = {
@@ -695,13 +695,6 @@ HELP_FIELDS = [
 ]
 
 # ───────── bot ─────────
-if globals().get("_BOT_STATE"):
-    print("stopping previous instance...")
-    _ob, _ol = _BOT_STATE
-    try: asyncio.run_coroutine_threadsafe(_ob.close(), _ol).result(timeout=15)
-    except Exception: pass
-    time.sleep(1)
-
 intents = discord.Intents.default()
 intents.message_content = True
 
@@ -850,11 +843,5 @@ async def slash_help(interaction):
     for n, v in HELP_FIELDS: e.add_field(name=n, value=v, inline=False)
     await interaction.followup.send(embed=e)
 
-_loop = asyncio.new_event_loop()
-def _run():
-    asyncio.set_event_loop(_loop)
-    try: _loop.run_until_complete(bot.start(TOKEN))
-    except Exception: print("\n=== BOT CRASHED ==="); traceback.print_exc()
-threading.Thread(target=_run, daemon=True).start()
-_BOT_STATE = (bot, _loop)
 print("Bot launching.")
+bot.run(TOKEN)
