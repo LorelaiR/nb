@@ -709,6 +709,7 @@ bot = BooruBot()
 async def on_app_error(interaction, error):
     try:
         traceback.print_exc()
+        traceback.print_exc()
         msg = f"error: `{type(error).__name__}: {str(error)[:200]}`"
         if interaction.response.is_done():
             await interaction.followup.send(msg, ephemeral=True)
@@ -728,7 +729,6 @@ async def on_ready():
             print(f"  {g.name}: {[c.name for c in await bot.tree.fetch_commands(guild=g)]}")
             bot.synced.add(g.id)
         except Exception as e: print(f"  sync FAILED: {e}")
-            traceback.print_exc()
     if len(TAG_INDEX) < 500: asyncio.create_task(load_tags())
 
 SOURCE_CHOICES = [
