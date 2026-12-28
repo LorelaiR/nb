@@ -13,11 +13,11 @@ POOL        = 200
 DEFAULT_N   = 5
 IMPERSONATE = "chrome"
 UA_BOT      = "PersonalBooruBot/1.0"
-TAG_PAGES   = 8
+TAG_PAGES   = 3
 FFMPEG      = shutil.which("ffmpeg")
 FFPROBE     = shutil.which("ffprobe")
 SEM_N       = 4
-DEAD_TTL    = 300
+DEAD_TTL    = 60
 BUDGET      = 55
 
 _tls = threading.local()
@@ -489,6 +489,7 @@ async def load_tags():
             rows = await _tag_api(name, pid)
             if not rows: break
             got.update(rows)
+            await asyncio.sleep(1.5)
         for k, v in got.items(): counts[k] = max(counts.get(k, 0), v)
     for t in SEED: counts.setdefault(t, 1)
     TAG_INDEX = sorted(counts.items(), key=lambda kv: -kv[1])[:400000]
@@ -496,10 +497,10 @@ async def load_tags():
     print("TAG INDEX:", TAG_STATUS)
 
 async def live_tag_lookup(frag):
-    if len(frag) < 2: return []
+    if len(frag) < 3: return []
     if frag in LIVE_CACHE: return LIVE_CACHE[frag]
     out = {}
-    for name in ("xbooru", "danbooru"):
+    for name in ("xbooru",):
         try:
             if name == "danbooru":
                 st, txt = await api("https://danbooru.donmai.us/tags.json",
@@ -600,9 +601,8 @@ async def collect(source, tags, count, media, limit, links=False):
         elif media == "video": urls = [u for u in urls if kind(u) in ("video", "animated")]
         elif media == "animated": urls = [u for u in urls if kind(u) == "animated"]
         if not urls:
-            if name not in SOFT or st != 200:
+            if st != 200:
                 DEAD[name] = time.time() + DEAD_TTL
-            last = (name, 0, 0, st, snip); continue
         DEAD.pop(name, None)
         random.shuffle(urls)
         if links:
@@ -708,6 +708,7 @@ bot = BooruBot()
 @bot.tree.error
 async def on_app_error(interaction, error):
     try:
+        traceback.print_exc()
         msg = f"error: `{type(error).__name__}: {str(error)[:200]}`"
         if interaction.response.is_done():
             await interaction.followup.send(msg, ephemeral=True)
@@ -727,6 +728,7 @@ async def on_ready():
             print(f"  {g.name}: {[c.name for c in await bot.tree.fetch_commands(guild=g)]}")
             bot.synced.add(g.id)
         except Exception as e: print(f"  sync FAILED: {e}")
+            traceback.print_exc()
     if len(TAG_INDEX) < 500: asyncio.create_task(load_tags())
 
 SOURCE_CHOICES = [
@@ -818,6 +820,7 @@ async def slash_dbg(interaction, source: str, tags: str = "1girl"):
     await interaction.response.defer()
     if source not in SOURCES:
         return await interaction.followup.send(f"pick: {', '.join(SOURCES)}", ephemeral=True)
+        DEAD.pop(source, None)
     try: urls, st, snip = await SOURCES[source](tags, 5)
     except Exception as e:
         return await interaction.followup.send(f"`{source}` raised: `{type(e).__name__}: {e}`")
@@ -826,6 +829,7 @@ async def slash_dbg(interaction, source: str, tags: str = "1girl"):
 @bot.tree.command(name="tags", description="Look up a tag and its post count")
 async def slash_tags(interaction, fragment: str = ""):
     await interaction.response.defer()
+    DEAD.clear()
     f = fragment.replace("_", " ").lower().strip()
     hits = [x for x in TAG_INDEX if f in x[0]][:40] if f else TAG_INDEX[:40]
     if len(hits) < 5 and len(f) >= 2:
