@@ -110,6 +110,35 @@ def _ep_video(data, limit):
         if _probe(p) <= 0: return None
     return _prep_media(data, "mp4", limit, 60)
 
+def _prep_url(url, limit, trim, referer):
+    if not FFMPEG: return None
+    with tempfile.TemporaryDirectory() as td:
+        pat = os.path.join(td, "p_%02d.mp4")
+        hdr = f"Referer: {referer}\r\n" if referer else ""
+        kbps = 900
+        try:
+            subprocess.run(
+                [FFMPEG, "-y", "-loglevel", "error",
+                 "-user_agent", "Mozilla/5.0",
+                 "-headers", hdr,
+                 "-i", url,
+                 "-map", "0:v:0", "-map", "0:a:0?",
+                 "-c:v", "libx264", "-preset", "ultrafast",
+                 "-b:v", f"{kbps}k", "-maxrate", f"{int(kbps*1.4)}k", "-bufsize", f"{kbps*2}k",
+                 "-pix_fmt", "yuv420p", "-vf", "scale='min(640,iw)':-2",
+                 "-c:a", "aac", "-b:a", "48k", "-ac", "2",
+                 "-t", str(trim),
+                 "-f", "segment", "-segment_time", str(trim),
+                 "-reset_timestamps", "1", pat],
+                check=True, timeout=70, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except Exception:
+            return None
+        res = []
+        for p in sorted(glob.glob(os.path.join(td, "p_*.mp4"))):
+            with open(p, "rb") as f: b = f.read()
+            if b and len(b) <= limit: res.append((b, "mp4"))
+        return res or None
+
 # ───────── parsing ─────────
 URL_RE    = re.compile(r'(?:file_url|large_file_url|file_url_large)"\s*[:=]\s*"(https?:[\\/]+[^"]+)"')
 SAMPLE_RE = re.compile(r'"sample_url"\s*:\s*"(https?:[\\/]+[^"]+)"')
@@ -214,6 +243,14 @@ RG_SYN = {
     "big-ass": {"big-ass", "big-booty"},
     "big-tits": {"big-tits", "big-boobs", "busty"},
     "bimbo": {"bimbo", "bimbofication"},
+    "indian": {"indian", "desi", "india", "indian-girl", "desi-girl", "indian-woman", "south-asian"},
+    "asian": {"asian", "asian-girl", "japanese", "korean", "thai", "chinese", "filipina", "vietnamese"},
+    "ebony": {"ebony", "black", "african", "african-american"},
+    "black": {"ebony", "black", "african"},
+    "latina": {"latina", "latin", "mexican", "colombian", "brazilian"},
+    "arab": {"arab", "arabian", "middle-eastern"},
+    "white": {"caucasian", "white"},
+    "caucasian": {"caucasian", "white", "european"},
 }
 
 # ethnicity needs canonical tag names — "black" is hair/clothing on RedGifs
@@ -245,7 +282,7 @@ async def fetch_redgifs(tags, limit):
            "Referer": REFERERS["redgifs"]}
 
     async def sweep(q, order, pages):
-        got = []
+        strong, loose = [], []
         for page in pages:
             try:
                 st, txt = await api("https://api.redgifs.com/v2/gifs/search",
@@ -258,34 +295,44 @@ async def fetch_redgifs(tags, limit):
                     u = (g.get("urls") or {}).get("sd") or (g.get("urls") or {}).get("hd")
                     if not u: continue
                     gt = {str(x).lower() for x in (g.get("tags") or [])}
-                    if gt & wanted: got.append((len(gt & wanted), u))
+                    hit = gt & wanted
+                    if hit:
+                        strong.append((len(hit), u))
+                    elif any(w in t for w in wanted for t in gt):
+                        loose.append(u)
             except Exception:
                 pass
-        return got
+        return strong, loose
 
-    terms = list(dict.fromkeys(qparts))[:3]
-    jobs = [sweep(t, o, random.sample([1, 2, 3, 4], 2))
+    terms = list(dict.fromkeys(qparts))[:2]
+    jobs = [sweep(t, o, random.sample([1, 2, 3, 4, 5, 6], 3))
             for t in terms for o in ("top", "trending")]
-    found = []
-    for chunk in await asyncio.gather(*jobs, return_exceptions=True):
-        if isinstance(chunk, list): found.extend(chunk)
-    if not found and primary:
-        found = await sweep(" ".join(sorted(primary)), "top", [1, 2, 3, 4])
-    if not found:
+    strong, loose = [], []
+    for res in await asyncio.gather(*jobs, return_exceptions=True):
+        if isinstance(res, tuple):
+            strong.extend(res[0]); loose.extend(res[1])
+    if not strong and primary:
+        s2, l2 = await sweep(" ".join(sorted(primary)), "top", [1, 2, 3, 4])
+        strong.extend(s2); loose.extend(l2)
+    if not strong and not loose:
         return [], 200, "no exact tag match (redgifs)"
 
-    found = await sweep(" ".join(qparts), [1, 2])
-    if not found and primary:
-        found = await sweep(" ".join(sorted(primary)), [1, 2, 3])
-    if not found:
-        return [], 200, "no exact tag match (redgifs)"
+    strong.sort(key=lambda x: -x[0])
+    picked = [u for _, u in strong]
+    note = f"exact {len(picked)}"
+    if len(picked) < 12 and loose:
+        add = loose[:36 - len(picked)]
+        picked += add
+        note += f" +{len(add)} near"
+    if not strong:
+        note = "off-tag match · " + note
 
-    random.shuffle(found)
-    found.sort(key=lambda x: -x[0])
+    random.shuffle(loose)
     seen, out = set(), []
-    for _, u in found:
-        if u not in seen: seen.add(u); out.append(u)
-    return out[:limit], 200, f"exact tag match ({len(out)})"
+    for u in picked + loose:
+        if u in seen: continue
+        seen.add(u); out.append(u)
+    return out[:limit], 200, note
 
 def _ep_src(x):
     if isinstance(x, str): return x or None
@@ -631,15 +678,14 @@ async def total_count(source, tags):
 async def _fetch_media(name, u, limit):
     for ref in (REFERERS.get(name), None):
         if name == "eporner" and kind(u) == "video":
+            out = await asyncio.to_thread(_prep_url, u, limit, 60, ref)
+            if out: return out
             try: code, data = await head_get(u, 12_000_000, ref)
             except Exception: continue
             if code not in (200, 206) or not data: continue
             out = await asyncio.to_thread(_ep_video, data, limit)
             if out: return out
-            try: code, data = await get_bytes(u, ref, timeout=40)
-            except Exception: continue
-            if code != 200 or not data: continue
-            return await asyncio.to_thread(_prep_media, data, "mp4", limit, 90)
+            continue
         try: code, data = await get_bytes(u, ref)
         except Exception: continue
         if code != 200 or not data or len(data) > 200_000_000: continue
@@ -680,7 +726,9 @@ async def collect(source, tags, count, media, limit, links=False):
             last = (name, 0, 0, st, snip)
             continue
         DEAD.pop(name, None)
-        random.shuffle(urls)
+        head = urls[:max(count * 3, 6)]
+        random.shuffle(head)
+        urls = head + urls[len(head):]
         if links:
             return [], urls[:count], len(urls), 0, st, snip, name
         picks = urls[:max(count, 1)]
@@ -791,7 +839,6 @@ bot = BooruBot()
 @bot.tree.error
 async def on_app_error(interaction, error):
     try:
-        traceback.print_exc()
         traceback.print_exc()
         msg = f"error: `{type(error).__name__}: {str(error)[:200]}`"
         if interaction.response.is_done():
