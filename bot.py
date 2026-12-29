@@ -221,12 +221,12 @@ async def fetch_redgifs(tags, limit):
     hdr = {"Authorization": f"Bearer {tok}", "User-Agent": UA_BOT,
            "Referer": REFERERS["redgifs"]}
 
-    async def sweep(q, pages):
+    async def sweep(q, order, pages):
         got = []
         for page in pages:
             try:
                 st, txt = await api("https://api.redgifs.com/v2/gifs/search",
-                                    {"search_text": q, "count": 100, "order": "top", "page": page},
+                                    {"search_text": q, "count": 100, "order": order, "page": page},
                                     hdr, timeout=20)
             except Exception:
                 continue
@@ -239,6 +239,17 @@ async def fetch_redgifs(tags, limit):
             except Exception:
                 pass
         return got
+
+    terms = list(dict.fromkeys(qparts))[:3]
+    jobs = [sweep(t, o, random.sample([1, 2, 3, 4], 2))
+            for t in terms for o in ("top", "trending")]
+    found = []
+    for chunk in await asyncio.gather(*jobs, return_exceptions=True):
+        if isinstance(chunk, list): found.extend(chunk)
+    if not found and primary:
+        found = await sweep(" ".join(sorted(primary)), "top", [1, 2, 3, 4])
+    if not found:
+        return [], 200, "no exact tag match (redgifs)"
 
     found = await sweep(" ".join(qparts), [1, 2])
     if not found and primary:
@@ -253,12 +264,26 @@ async def fetch_redgifs(tags, limit):
         if u not in seen: seen.add(u); out.append(u)
     return out[:limit], 200, f"exact tag match ({len(out)})"
 
+def _ep_src(x):
+    if isinstance(x, str): return x or None
+    if isinstance(x, dict): return x.get("src") or None
+    return None
+
 def _ep_thumb(v):
     for k in ("default_thumb", "image", "thumb"):
-        if v.get(k): return v[k]
-    th = v.get("thumbs") or {}
-    for k in ("big", "large", "medium", "small"):
-        if th.get(k): return th[k]
+        s = _ep_src(v.get(k))
+        if s: return s
+    th = v.get("thumbs")
+    if isinstance(th, list):
+        for d in th:
+            if isinstance(d, dict) and d.get("size") == "big" and d.get("src"): return d["src"]
+        for d in th:
+            s = _ep_src(d)
+            if s: return s
+    elif isinstance(th, dict):
+        for k in ("big", "large", "medium", "small"):
+            s = _ep_src(th.get(k))
+            if s: return s
     return None
 
 async def fetch_eporner(tags, limit):
@@ -320,38 +345,45 @@ async def fetch_rguser(tags, limit):
     words = [w for w in tags.split() if w not in RG_DROP]
     if not words: return [], 200, "needs a username"
     name = words[0].replace("_", "-").lower()
-    q = " ".join(words).replace("_", "-").lower()
-    n = min(limit, 40)
+    n = min(limit, 60)
     try:
         tok = await _rg_token()
     except Exception as e:
         return [], 0, f"token failed: {e}"
+    hdr = {"Authorization": f"Bearer {tok}", "User-Agent": UA_BOT,
+           "Referer": REFERERS["redgifs"]}
 
-    attempts = [(q, random.randint(1, 10)), (q, 1)]
-    if q != name:
-        attempts += [(name, random.randint(1, 10)), (name, 1)]
+    def pick(payload):
+        out = []
+        for g in payload.get("gifs", []):
+            if str(g.get("userName", "")).lower() != name: continue
+            u = (g.get("urls") or {}).get("sd") or (g.get("urls") or {}).get("hd")
+            if u: out.append(u)
+        return out
 
-    urls, st, txt = [], 0, ""
-    for term, page in attempts:
+    st, txt, urls = 0, "", []
+    for order in (random.choice(["top", "latest", "trending"]), "top"):
         try:
-            st, txt = await api("https://api.redgifs.com/v2/gifs/search",
-                                {"search_text": term, "count": n,
-                                 "order": random.choice(["trending", "top", "latest", "oldest"]),
-                                 "page": page},
-                                {"Authorization": f"Bearer {tok}", "User-Agent": UA_BOT,
-                                 "Referer": REFERERS["redgifs"]}, timeout=20)
+            st, txt = await api(f"https://api.redgifs.com/v2/users/{name}/search",
+                                {"count": n, "order": order, "page": 1}, hdr, timeout=20)
         except Exception as e:
             txt = f"failed: {type(e).__name__}"; continue
+        try: urls = pick(json.loads(txt))
+        except Exception: urls = []
+        if urls: break
+
+    if not urls:
         try:
-            for g in json.loads(txt).get("gifs", []):
-                u = (g.get("urls") or {}).get("sd") or (g.get("urls") or {}).get("hd")
-                if u: urls.append(u)
-        except Exception:
-            pass
-        if urls:
-            random.shuffle(urls)
-            return urls, st, f"search `{term}` p{page}"
-    return [], st, txt[:300]
+            st, txt = await api("https://api.redgifs.com/v2/gifs/search",
+                                {"search_text": name, "count": 100, "order": "top", "page": 1},
+                                hdr, timeout=20)
+            urls = pick(json.loads(txt))
+        except Exception: pass
+    if not urls:
+        return [], st, f"no clips by `{name}`"
+
+    random.shuffle(urls)
+    return urls, st, f"user `{name}` ({len(urls)})"
 
 # ───────── pornpics (galleries by keyword) ─────────
 async def fetch_pornpics(tags, limit):
@@ -411,8 +443,7 @@ PLAN = {
     "auto":  [(n, "") for n in AUTO_ORDER],
     "anime": [(n, "") for n in ANIME_ORDER],
     "west":  [(n, "") for n in WEST_ORDER],
-    "real":  [("redgifs", ""), ("eporner", ""), ("pornpics", ""),
-              ("coomer", ""), ("rguser", ""), ("reddit", "")],
+    "real":  [("redgifs", ""), ("eporner", ""), ("pornpics", ""), ("coomer", ""), ("reddit", "")],
 }
 REAL_SITES = {"redgifs", "eporner", "pornpics", "coomer", "rguser", "reddit"}
 
@@ -603,6 +634,8 @@ async def collect(source, tags, count, media, limit, links=False):
         if not urls:
             if st != 200:
                 DEAD[name] = time.time() + DEAD_TTL
+            last = (name, 0, 0, st, snip)
+            continue
         DEAD.pop(name, None)
         random.shuffle(urls)
         if links:
@@ -823,9 +856,9 @@ async def slash_sources(interaction):
 @bot.tree.command(name="dbg", description="Raw API response for a source")
 async def slash_dbg(interaction, source: str, tags: str = "1girl"):
     await interaction.response.defer()
+    DEAD.pop(source, None)
     if source not in SOURCES:
         return await interaction.followup.send(f"pick: {', '.join(SOURCES)}", ephemeral=True)
-        DEAD.pop(source, None)
     try: urls, st, snip = await SOURCES[source](tags, 5)
     except Exception as e:
         return await interaction.followup.send(f"`{source}` raised: `{type(e).__name__}: {e}`")
