@@ -40,6 +40,20 @@ async def get_bytes(url, referer=None, timeout=12):
     if referer: h["Referer"] = referer
     return await asyncio.to_thread(_sync_get, url, None, h, True, timeout)
 
+def _sync_head(url, nbytes, referer, timeout):
+    h = {"Accept": "*/*", "Range": f"bytes=0-{nbytes}"}
+    if referer: h["Referer"] = referer
+    r = _sess().get(url, headers=h, timeout=timeout, stream=True)
+    if r.status_code not in (200, 206): return r.status_code, b""
+    buf = bytearray()
+    for chunk in r.iter_content(262144):
+        if chunk: buf.extend(chunk)
+        if len(buf) >= nbytes: break
+    return r.status_code, bytes(buf)
+
+async def head_get(url, nbytes, referer=None, timeout=25):
+    return await asyncio.to_thread(_sync_head, url, nbytes, referer, timeout)
+
 _SEM = asyncio.Semaphore(SEM_N)
 DEAD = {}
 SOFT = {"redgifs", "eporner", "reddit"}
@@ -53,7 +67,7 @@ def _probe(path):
         return float(r.stdout.strip())
     except Exception: return 0.0
 
-def _prep_media(data, ext, limit):
+def _prep_media(data, ext, limit, trim=None):
     if not FFMPEG or not FFPROBE or not data: return [(data, ext)]
     with tempfile.TemporaryDirectory() as td:
         src = os.path.join(td, "in." + (ext or "webm"))
@@ -61,6 +75,7 @@ def _prep_media(data, ext, limit):
             with open(src, "wb") as f: f.write(data)
             dur = _probe(src)
             if dur <= 0: dur = 30.0
+            if trim: dur = min(dur, float(trim))
             parts = max(1, min(MAX_ATTACH, math.ceil(dur / 90.0)))
             seg = dur / parts
             total = limit * parts * 0.80
@@ -74,6 +89,7 @@ def _prep_media(data, ext, limit):
                  "-b:v", f"{kbps}k", "-maxrate", f"{int(kbps*1.4)}k", "-bufsize", f"{kbps*2}k",
                  "-pix_fmt", "yuv420p", "-vf", "scale='min(640,iw)':-2",
                  "-c:a", "aac", "-b:a", "48k", "-ac", "2",
+                 "-t", str(int(dur) + 1),
                  "-f", "segment", "-segment_time", f"{seg:.2f}",
                  "-reset_timestamps", "1", pat],
                 check=True, timeout=600, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -86,6 +102,13 @@ def _prep_media(data, ext, limit):
         except Exception: return [(data, ext)]
 
 def is_mkv(b): return b[:4] == b"\x1a\x45\xdf\xa3"
+
+def _ep_video(data, limit):
+    with tempfile.TemporaryDirectory() as td:
+        p = os.path.join(td, "a.mp4")
+        with open(p, "wb") as f: f.write(data)
+        if _probe(p) <= 0: return None
+    return _prep_media(data, "mp4", limit, 60)
 
 # ───────── parsing ─────────
 URL_RE    = re.compile(r'(?:file_url|large_file_url|file_url_large)"\s*[:=]\s*"(https?:[\\/]+[^"]+)"')
@@ -294,8 +317,17 @@ async def fetch_eporner(tags, limit):
                          "thumbsize": "big", "order": "top-weekly", "format": "json"},
                         {"Referer": REFERERS["eporner"], "Accept": "application/json"})
     urls = []
+    want_vid = MEDIA_MODE == "video"
     try:
         for v in json.loads(txt).get("videos", []):
+            if want_vid:
+                m = re.search(r"video-([A-Za-z0-9]+)", v.get("url") or "")
+                if not m:
+                    m = re.search(r"embed/([A-Za-z0-9]+)", v.get("embed") or "")
+                if m:
+                    h = m.group(1)
+                    urls.append(f"https://gvideo.eporner.com/{h}/{h}.mp4")
+                continue
             u = _ep_thumb(v)
             if u: urls.append(u)
     except Exception: pass
@@ -430,6 +462,7 @@ async def fetch_coomer(tags, limit):
     except Exception: pass
     return urls, st, (txt[:400] if txt else f"all hosts failed: {err}")
 
+MEDIA_MODE = "any"
 SOURCES = {"xbooru": fetch_xbooru, "danbooru": fetch_danbooru, "safebooru": fetch_safebooru,
            "e621": fetch_e621, "redgifs": fetch_redgifs, "rguser": fetch_rguser,
            "eporner": fetch_eporner, "pornpics": fetch_pornpics,
@@ -597,6 +630,16 @@ async def total_count(source, tags):
 
 async def _fetch_media(name, u, limit):
     for ref in (REFERERS.get(name), None):
+        if name == "eporner" and kind(u) == "video":
+            try: code, data = await head_get(u, 12_000_000, ref)
+            except Exception: continue
+            if code not in (200, 206) or not data: continue
+            out = await asyncio.to_thread(_ep_video, data, limit)
+            if out: return out
+            try: code, data = await get_bytes(u, ref, timeout=40)
+            except Exception: continue
+            if code != 200 or not data: continue
+            return await asyncio.to_thread(_prep_media, data, "mp4", limit, 90)
         try: code, data = await get_bytes(u, ref)
         except Exception: continue
         if code != 200 or not data or len(data) > 200_000_000: continue
@@ -678,6 +721,8 @@ async def safe_send(interaction, content, files=None, ephemeral=False):
             traceback.print_exc()
 
 async def deliver(interaction, tags, source, count, media, links):
+    global MEDIA_MODE
+    MEDIA_MODE = media
     await interaction.response.defer()
     limit = (interaction.guild.filesize_limit if interaction.guild else 10_485_760) - 1_000_000
     n = max(1, min(count, MAX_ATTACH))
