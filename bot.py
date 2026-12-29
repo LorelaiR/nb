@@ -628,16 +628,21 @@ def fallback_note(source, used):
     return ""
 
 async def safe_send(interaction, content, files=None, ephemeral=False):
+    kwargs = {}
+    if files:
+        kwargs["files"] = files
+    if ephemeral:
+        kwargs["ephemeral"] = True
     try:
-        await interaction.followup.send(content[:1900], files=files or None,
-                                        ephemeral=ephemeral)
+        await interaction.followup.send(str(content)[:1900], **kwargs)
         return
     except Exception as e:
+        traceback.print_exc()
         try:
             await interaction.followup.send(
-                content[:1400] + f"\n(send failed: `{type(e).__name__}`)", ephemeral=ephemeral)
+                str(content)[:1400] + f"\n(send failed: `{type(e).__name__}`)", ephemeral=True)
         except Exception:
-            pass
+            traceback.print_exc()
 
 async def deliver(interaction, tags, source, count, media, links):
     await interaction.response.defer()
@@ -654,7 +659,7 @@ async def deliver(interaction, tags, source, count, media, links):
             f"`{tags}` — `{type(e).__name__}: {e}`", ephemeral=True)
 
     if not files and not link_out and "r/" in tags:
-        stripped = " ".join(w for w in tags.split() if not w.lower().startswith("r/"))
+        stripped = " ".join(str(w) for w in tags.split() if not str(w).lower().startswith("r/"))
         if stripped:
             try:
                 files, link_out, found, tried, st, snip, used = await asyncio.wait_for(
@@ -675,7 +680,7 @@ async def deliver(interaction, tags, source, count, media, links):
     head = f"`{tags}` · {used} · {len(files) + len(link_out)}"
     if total is not None: head += f" of ~{total:,}"
     if snip.startswith("off-tag"): head += " ⚠ off-tag"
-    if link_out: head += "\n" + "\n".join(link_out[:5])
+    if link_out: head += "\n" + "\n".join(str(x) for x in link_out[:5])
     await safe_send(interaction, head, files or None)
 
 HELP_FIELDS = [
