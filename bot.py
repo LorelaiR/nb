@@ -343,13 +343,10 @@ async def fetch_redgifs(tags, limit):
         for page in pages:
             try:
                 async with _RG_SEM:
-                try:
                     st, txt = await api_r("https://api.redgifs.com/v2/gifs/search",
                                           {"search_text": q, "count": 100,
                                            "order": order, "page": page},
                                           hdr, timeout=20)
-                except Exception:
-                    continue
             except Exception:
                 continue
             try:
