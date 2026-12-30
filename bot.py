@@ -127,11 +127,11 @@ def _prep_media(data, ext, limit, trim=None):
 def is_mkv(b): return b[:4] == b"\x1a\x45\xdf\xa3"
 
 def _ep_video(data, limit):
-    with tempfile.TemporaryDirectory() as td:
-        p = os.path.join(td, "a.mp4")
-        with open(p, "wb") as f: f.write(data)
-        if _probe(p) <= 0: return None
-    return _prep_media(data, "mp4", limit, 60)
+    out = _prep_media(data, "mp4", limit, CLIP_TRIM)
+    if not out: return None
+    if len(out) == 1 and len(out[0][0]) == len(data):
+        return None
+    return out
 
 def _prep_url(url, limit, trim, referer):
     if not FFMPEG: return None
@@ -758,12 +758,12 @@ async def total_count(source, tags):
 async def _fetch_media(name, u, limit):
     for ref in (REFERERS.get(name), None):
         if name == "eporner" and kind(u) == "video":
-            out = await asyncio.to_thread(_prep_url, u, limit, CLIP_TRIM, ref)
-            if out: return out
-            try: code, data = await head_get(u, 12_000_000, ref)
+            try: code, data = await head_get(u, CLIP_TRIM * 200_000, ref)
             except Exception: continue
             if code not in (200, 206) or not data: continue
             out = await asyncio.to_thread(_ep_video, data, limit)
+            if out: return out
+            out = await asyncio.to_thread(_prep_url, u, limit, CLIP_TRIM, ref)
             if out: return out
             continue
         try: code, data = await get_bytes(u, ref)
@@ -887,6 +887,8 @@ async def deliver(interaction, tags, source, count, media, links):
     if total is not None: head += f" of ~{total:,}"
     if snip.startswith("off-tag"): head += " ⚠ off-tag"
     if link_out: head += "\n" + "\n".join(str(x) for x in link_out[:5])
+    if used == "eporner" and media == "video" and link_out:
+        head += "\n⚠ video fetch failed"
     await safe_send(interaction, head, files or None)
 
 HELP_FIELDS = [
