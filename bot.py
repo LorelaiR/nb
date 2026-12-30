@@ -8,17 +8,24 @@ from discord.ext import commands
 from curl_cffi import requests as cffi
 
 TOKEN       = os.environ["TOKEN"]
-MAX_ATTACH  = 10
-POOL        = 200
-DEFAULT_N   = 5
+
+# ══════════════════════════════════════════════════════════════
+#  CONFIG — the only numbers worth touching
+# ══════════════════════════════════════════════════════════════
+MAX_ATTACH  = 10     # max files in one reply
+POOL        = 200    # candidates pulled from a source before picking
+DEFAULT_N   = 5      # default result count
+TAG_PAGES   = 3      # tag index depth, higher = slower startup
+SEM_N       = 4      # parallel media downloads
+DEAD_TTL    = 60     # seconds a failing source stays benched
+BUDGET      = 70     # seconds before a search gives up
+CLIP_TRIM   = 60     # seconds kept from long videos
+# ══════════════════════════════════════════════════════════════
+
 IMPERSONATE = "chrome"
 UA_BOT      = "PersonalBooruBot/1.0"
-TAG_PAGES   = 3
 FFMPEG      = shutil.which("ffmpeg")
 FFPROBE     = shutil.which("ffprobe")
-SEM_N       = 4
-DEAD_TTL    = 60
-BUDGET      = 55
 
 _tls = threading.local()
 def _sess():
@@ -34,6 +41,21 @@ def _sync_get(url, params, headers, binary, timeout):
 
 async def api(url, params=None, headers=None, timeout=15):
     return await asyncio.to_thread(_sync_get, url, params, headers, False, timeout)
+
+async def api_r(url, params=None, headers=None, timeout=15, tries=2):
+    st, txt = 0, ""
+    for i in range(tries):
+        try:
+            st, txt = await api(url, params, headers, timeout)
+        except Exception:
+            if i == tries - 1: raise
+            await asyncio.sleep(0.4)
+            continue
+        if st in (429, 500, 502, 503, 504) and i < tries - 1:
+            await asyncio.sleep(0.8)
+            continue
+        return st, txt
+    return st, txt
 
 async def get_bytes(url, referer=None, timeout=12):
     h = {"Accept": "image/*,video/*,*/*"}
@@ -55,6 +77,7 @@ async def head_get(url, nbytes, referer=None, timeout=25):
     return await asyncio.to_thread(_sync_head, url, nbytes, referer, timeout)
 
 _SEM = asyncio.Semaphore(SEM_N)
+_RG_SEM = asyncio.Semaphore(3)
 DEAD = {}
 SOFT = {"redgifs", "eporner", "reddit"}
 
@@ -181,7 +204,8 @@ REFERERS = {k: v.rsplit("/", 1)[0] + "/" for k, v in DAPI.items()}
 REFERERS.update({"redgifs": "https://www.redgifs.com/", "reddit": "https://www.reddit.com/",
                  "eporner": "https://www.eporner.com/", "pornpics": "https://www.pornpics.com/",
                  "coomer": "https://coomer.su/", "danbooru": "https://danbooru.donmai.us/",
-                 "e621": "https://e621.net/"})
+                 "e621": "https://e621.net/"}, "r34": "https://rule34.xxx/", "realbooru": "https://realbooru.com/",
+                 "paheal": "https://rule34.paheal.net/",)
 
 async def _dapi(name, tags, limit):
     st, txt = 0, ""
@@ -215,6 +239,38 @@ async def fetch_e621(tags, limit):
         urls = [p["file"]["url"] for p in json.loads(txt).get("posts", [])
                 if p.get("file", {}).get("url")]
     except Exception: urls = extract(txt)
+    return urls, st, txt[:400]
+
+# ───────── r34 wrapper (keyless, covers rule34.xxx + siblings) ─────────
+WRAP = "https://api.r34.app/booru/{site}/posts"
+WRAP_REF = "https://r34.app/"
+
+async def _wrap(site, tags, limit):
+    st, txt = await api_r(WRAP.format(site=site),
+                          {"baseEndpoint": site, "tags": tags,
+                           "limit": min(limit, 100), "order": "random"},
+                          {"Referer": WRAP_REF, "Accept": "application/json"})
+    urls = []
+    try:
+        for post in json.loads(txt).get("data", []):
+            for f in ("high_res_file", "low_res_file"):
+                u = (post.get(f) or {}).get("url")
+                if u and kind(u) in ("image", "video", "animated"):
+                    urls.append(u)
+                    break
+    except Exception: pass
+    return urls, st, txt[:400]
+
+async def fetch_r34(t, l):       return await _wrap("rule34.xxx", t, l)
+async def fetch_realbooru(t, l): return await _wrap("realbooru.com", t, l)
+
+PAHEAL = "https://rule34.paheal.net/api/danbooru/find_posts"
+PAHEAL_RE = re.compile(r'file_url="(https?://[^"]+)"')
+
+async def fetch_paheal(tags, limit):
+    st, txt = await api_r(PAHEAL, {"tags": tags, "limit": min(limit, 100)},
+                          {"Referer": "https://rule34.paheal.net/", "User-Agent": UA_BOT})
+    urls = [m.group(1) for m in PAHEAL_RE.finditer(txt)]
     return urls, st, txt[:400]
 
 # ───────── redgifs ─────────
@@ -285,9 +341,14 @@ async def fetch_redgifs(tags, limit):
         strong, loose = [], []
         for page in pages:
             try:
-                st, txt = await api("https://api.redgifs.com/v2/gifs/search",
-                                    {"search_text": q, "count": 100, "order": order, "page": page},
-                                    hdr, timeout=20)
+                async with _RG_SEM:
+                try:
+                    st, txt = await api_r("https://api.redgifs.com/v2/gifs/search",
+                                          {"search_text": q, "count": 100,
+                                           "order": order, "page": page},
+                                          hdr, timeout=20)
+                except Exception:
+                    continue
             except Exception:
                 continue
             try:
@@ -511,21 +572,25 @@ async def fetch_coomer(tags, limit):
 
 MEDIA_MODE = "any"
 SOURCES = {"xbooru": fetch_xbooru, "danbooru": fetch_danbooru, "safebooru": fetch_safebooru,
-           "e621": fetch_e621, "redgifs": fetch_redgifs, "rguser": fetch_rguser,
-           "eporner": fetch_eporner, "pornpics": fetch_pornpics,
-           "coomer": fetch_coomer, "reddit": fetch_reddit}
+           "e621": fetch_e621, "r34": fetch_r34, "paheal": fetch_paheal,
+           "realbooru": fetch_realbooru, "redgifs": fetch_redgifs,
+           "rguser": fetch_rguser, "eporner": fetch_eporner,
+           "pornpics": fetch_pornpics, "coomer": fetch_coomer, "reddit": fetch_reddit}
 
-AUTO_ORDER  = ["xbooru", "danbooru", "e621", "safebooru", "redgifs"]
-ANIME_ORDER = ["danbooru", "xbooru", "safebooru", "e621"]
-WEST_ORDER  = ["danbooru", "xbooru"]
+# Chains are tried top to bottom. Move a name up to favour it,
+# delete a name to drop it, add a name to extend the catalogue.
+AUTO_ORDER  = ["r34", "xbooru", "danbooru", "e621", "safebooru", "redgifs"]
+ANIME_ORDER = ["danbooru", "r34", "xbooru", "safebooru", "e621", "paheal"]
+WEST_ORDER  = ["danbooru", "r34", "xbooru"]
 
 PLAN = {
     "auto":  [(n, "") for n in AUTO_ORDER],
     "anime": [(n, "") for n in ANIME_ORDER],
     "west":  [(n, "") for n in WEST_ORDER],
-    "real":  [("redgifs", ""), ("eporner", ""), ("pornpics", ""), ("coomer", ""), ("reddit", "")],
+    "real":  [("realbooru", ""), ("redgifs", ""), ("eporner", ""),
+              ("pornpics", ""), ("coomer", ""), ("reddit", "")],
 }
-REAL_SITES = {"redgifs", "eporner", "pornpics", "coomer", "rguser", "reddit"}
+REAL_SITES = {"realbooru", "redgifs", "eporner", "pornpics", "coomer", "rguser", "reddit"}
 
 IMG = (".jpg", ".jpeg", ".png", ".webp")
 ANIM = (".gif",)
@@ -625,10 +690,23 @@ async def live_tag_lookup(frag):
                      "limit": 100, "name_pattern": f"%{frag}%"}, {"Referer": REFERERS[name]})
                 out.update(parse_tag_rows(txt))
         except Exception: continue
-        if len(out) > 30: break
+        if len(out) > 30: break 
+    try: out.update(await r34_tags(frag))
+    except Exception: pass
     res = sorted(out.items(), key=lambda kv: -kv[1])[:30]
     LIVE_CACHE[frag] = res
     return res
+
+async def r34_tags(frag, limit=30):
+    st, txt = await api_r("https://api.r34.app/booru/rule34.xxx/tags",
+                          {"baseEndpoint": "rule34.xxx", "tag": frag, "limit": limit},
+                          {"Referer": WRAP_REF, "Accept": "application/json"})
+    out = {}
+    try:
+        for t in json.loads(txt).get("data", []):
+            if t.get("name"): out[t["name"]] = int(t.get("count") or 0)
+    except Exception: pass
+    return out
 
 def mk_choice(n, c, neg, prefix):
     label = f"{n} · filter" if n in PSEUDO_NAMES else f"{n} · {c:,}"
@@ -678,7 +756,7 @@ async def total_count(source, tags):
 async def _fetch_media(name, u, limit):
     for ref in (REFERERS.get(name), None):
         if name == "eporner" and kind(u) == "video":
-            out = await asyncio.to_thread(_prep_url, u, limit, 60, ref)
+            out = await asyncio.to_thread(_prep_url, u, limit, CLIP_TRIM, ref)
             if out: return out
             try: code, data = await head_get(u, 12_000_000, ref)
             except Exception: continue
@@ -815,9 +893,9 @@ HELP_FIELDS = [
 ("3. Structural", "`solo` = exactly one · `1girl` = at least one · `1boy` `2girls`"),
 ("4. Ratings", "`rating:safe` / `rating:questionable` / `rating:explicit`"),
 ("5. Real people",
- "`/real` is real-only. RedGifs (video) and Eporner (images), lowercase hyphenated tags:\n"
+ "`/real` is real-only. RealBooru (images, best tags), RedGifs (video), Eporner:\n"
  "`indian` `desi` `asian` `big-ass` `milf`. One tag at a time.\n"
- "`/booru` never touches these — it is anime-only."),
+ "`/booru` never touches these — it is anime-only. `source: r34` for the r34 catalogue."),
 ("6. Video / gifs",
  "`/video` is anime by default, `source: real` for real clips. Splits long ones inline."),
 ("7. Archetypes",
@@ -927,7 +1005,8 @@ async def slash_video(interaction, tags: str, source: str = "anime", count: int 
 async def slash_sources(interaction):
     await interaction.response.defer()
     TEST = {"redgifs": "solo", "reddit": "milf", "eporner": "indian",
-            "pornpics": "milf", "coomer": "mia-khalifa", "rguser": "mia"}
+            "pornpics": "milf", "coomer": "mia-khalifa", "rguser": "mia",
+            "r34": "1girl", "realbooru": "blonde", "paheal": "1girl"}
     async def one(name):
         try:
             urls, st, snip = await SOURCES[name](TEST.get(name, "1girl"), 3)
