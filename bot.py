@@ -204,8 +204,9 @@ REFERERS = {k: v.rsplit("/", 1)[0] + "/" for k, v in DAPI.items()}
 REFERERS.update({"redgifs": "https://www.redgifs.com/", "reddit": "https://www.reddit.com/",
                  "eporner": "https://www.eporner.com/", "pornpics": "https://www.pornpics.com/",
                  "coomer": "https://coomer.su/", "danbooru": "https://danbooru.donmai.us/",
-                 "e621": "https://e621.net/"}, "r34": "https://rule34.xxx/", "realbooru": "https://realbooru.com/",
-                 "paheal": "https://rule34.paheal.net/",)
+                 "e621": "https://e621.net/", "r34": "https://rule34.xxx/",
+                 "realbooru": "https://realbooru.com/",
+                 "paheal": "https://rule34.paheal.net/"})
 
 async def _dapi(name, tags, limit):
     st, txt = 0, ""
