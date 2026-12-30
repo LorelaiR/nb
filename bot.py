@@ -247,20 +247,24 @@ WRAP = "https://api.r34.app/booru/{site}/posts"
 WRAP_REF = "https://r34.app/"
 
 async def _wrap(site, tags, limit):
-    st, txt = await api_r(WRAP.format(site=site),
-                          {"baseEndpoint": site, "tags": tags,
-                           "limit": min(limit, 100), "order": "random"},
-                          {"Referer": WRAP_REF, "Accept": "application/json"})
-    urls = []
-    try:
-        for post in json.loads(txt).get("data", []):
-            for f in ("high_res_file", "low_res_file"):
-                u = (post.get(f) or {}).get("url")
-                if u and kind(u) in ("image", "video", "animated"):
-                    urls.append(u)
-                    break
-    except Exception: pass
-    return urls, st, txt[:400]
+    st, txt = 0, ""
+    for extra in ({"order": "random"}, {}):
+        p = {"baseEndpoint": site, "tags": tags, "limit": min(limit, 100), **extra}
+        st, txt = await api_r(WRAP.format(site=site), p,
+                              {"Referer": WRAP_REF, "Accept": "application/json"})
+        urls = []
+        try:
+            for post in json.loads(txt).get("data", []):
+                for f in ("high_res_file", "low_res_file"):
+                    u = (post.get(f) or {}).get("url")
+                    if u and kind(u) in ("image", "video", "animated"):
+                        urls.append(u)
+                        break
+        except Exception:
+            pass
+        if urls:
+            return urls, st, txt[:400]
+    return [], st, txt[:400]
 
 async def fetch_r34(t, l):       return await _wrap("rule34.xxx", t, l)
 async def fetch_realbooru(t, l): return await _wrap("realbooru.com", t, l)
@@ -585,7 +589,7 @@ PLAN = {
     "auto":  [(n, "") for n in AUTO_ORDER],
     "anime": [(n, "") for n in ANIME_ORDER],
     "west":  [(n, "") for n in WEST_ORDER],
-    "real":  [("realbooru", ""), ("redgifs", ""), ("eporner", ""),
+    "real":  [("redgifs", ""), ("realbooru", ""), ("eporner", ""),
               ("pornpics", ""), ("coomer", ""), ("reddit", "")],
 }
 REAL_SITES = {"realbooru", "redgifs", "eporner", "pornpics", "coomer", "rguser", "reddit"}
