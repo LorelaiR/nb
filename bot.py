@@ -1042,6 +1042,8 @@ async def slash_dbg(interaction, source: str, tags: str = "1girl"):
 @bot.tree.command(name="vidtest", description="Diagnose the video pipeline on a tag or URL")
 async def slash_vidtest(interaction, target: str):
     await interaction.response.defer()
+    global MEDIA_MODE
+    MEDIA_MODE = "video"
     DEAD.pop("eporner", None)
     urls = [target] if target.startswith("http") else []
     if not urls:
