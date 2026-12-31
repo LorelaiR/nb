@@ -385,14 +385,14 @@ async def _wrap(site, tags, limit):
         try:
             for post in json.loads(txt).get("data", []):
                 for f in ("high_res_file", "low_res_file"):
-            u = (post.get(f) or {}).get("url")
-            if u and kind(u) in ("image", "video", "animated"):
-                urls.append(u)
-                break
-        else:
-            u = post.get("file_url") or post.get("sample_url") or post.get("preview_url")
-            if u and kind(u) in ("image", "video", "animated"):
-                urls.append(u)
+                    u = (post.get(f) or {}).get("url")
+                    if u and kind(u) in ("image", "video", "animated"):
+                        urls.append(u)
+                        break
+                else:
+                    u = post.get("file_url") or post.get("sample_url") or post.get("preview_url")
+                    if u and kind(u) in ("image", "video", "animated"):
+                        urls.append(u)
         except Exception:
             pass
         if urls:
