@@ -265,6 +265,7 @@ def _ep_make(vid, limit, trim):
         except Exception: payload = {}
         if _cands(payload): break
     cands = _cands(payload)
+    if not want: cands = list(reversed(cands))
     if not cands: return None, f"no src · keys={sorted(payload)[:8]}"
 
     try: want = float((payload.get("video") or {}).get("duration") or 0)
@@ -497,8 +498,8 @@ async def fetch_redgifs(tags, limit):
         return strong, loose
 
     terms = list(dict.fromkeys(qparts))[:2]
-    jobs = [sweep(t, o, random.sample([1, 2, 3, 4, 5, 6], 3))
-            for t in terms for o in ("top", "trending")]
+    jobs = [sweep(t, o, random.sample(range(1, 16), 3))
+            for t in terms for o in ("latest", "trending")]
     strong, loose = [], []
     for res in await asyncio.gather(*jobs, return_exceptions=True):
         if isinstance(res, tuple):
@@ -656,6 +657,40 @@ async def fetch_rguser(tags, limit):
     random.shuffle(urls)
     return urls, st, f"user `{name}` ({len(urls)})"
 
+async def fetch_rgfeed(tags, limit):
+    try: tok = await _rg_token()
+    except Exception as e: return [], 0, f"token failed: {e}"
+    hdr = {"Authorization": f"Bearer {tok}", "User-Agent": UA_BOT,
+           "Referer": REFERERS["redgifs"]}
+
+    async def one(order, page):
+        try:
+            async with _RG_SEM:
+                st, txt = await api_r("https://api.redgifs.com/v2/gifs/search",
+                                      {"count": 80, "order": order, "page": page},
+                                      hdr, timeout=20)
+        except Exception:
+            return []
+        got = []
+        try:
+            for g in json.loads(txt).get("gifs", []):
+                u = (g.get("urls") or {}).get("sd") or (g.get("urls") or {}).get("hd")
+                if u: got.append(u)
+        except Exception:
+            pass
+        return got
+
+    jobs = [one(o, random.randint(1, 40)) for o in ("latest", "trending", "latest")]
+    out, seen = [], set()
+    for chunk in await asyncio.gather(*jobs, return_exceptions=True):
+        if isinstance(chunk, list):
+            for u in chunk:
+                if u not in seen:
+                    seen.add(u); out.append(u)
+    if not out: return [], 200, "feed empty"
+    random.shuffle(out)
+    return out[:limit], 200, f"feed ({len(out)})"
+
 # ───────── pornpics (galleries by keyword) ─────────
 async def fetch_pornpics(tags, limit):
     q = " ".join(w.replace("_", " ") for w in tags.split() if w not in RG_DROP).strip()
@@ -705,7 +740,7 @@ MEDIA_MODE = "any"
 SOURCES = {"xbooru": fetch_xbooru, "danbooru": fetch_danbooru, "safebooru": fetch_safebooru,
            "e621": fetch_e621, "r34": fetch_r34, "paheal": fetch_paheal,
            "realbooru": fetch_realbooru, "redgifs": fetch_redgifs,
-           "rguser": fetch_rguser, "eporner": fetch_eporner,
+           "rgfeed": fetch_rgfeed, "rguser": fetch_rguser, "eporner": fetch_eporner,
            "pornpics": fetch_pornpics, "coomer": fetch_coomer, "reddit": fetch_reddit}
 
 # Chains are tried top to bottom. Move a name up to favour it,
@@ -720,8 +755,9 @@ PLAN = {
     "west":  [(n, "") for n in WEST_ORDER],
     "real":  [("redgifs", ""), ("realbooru", ""), ("eporner", ""),
               ("pornpics", ""), ("coomer", ""), ("reddit", "")],
+    "feed":  [("rgfeed", "")],
 }
-REAL_SITES = {"realbooru", "redgifs", "eporner", "pornpics", "coomer", "rguser", "reddit"}
+REAL_SITES = {"realbooru", "redgifs", "rgfeed", "eporner", "pornpics", "coomer", "rguser", "reddit"}
 
 IMG = (".jpg", ".jpeg", ".png", ".webp")
 ANIM = (".gif",)
@@ -1150,6 +1186,12 @@ async def slash_vidtest(interaction, target: str):
         await interaction.followup.send(f"`{vid}` · {why} · sizes {[len(b) for b, _ in out]}")
     else:
         await interaction.followup.send(f"`{vid}` · failed: {why}")
+
+@bot.tree.command(name="random", description="Random real clips — no tag needed")
+@app_commands.describe(count="how many (1-10)", media="image, video, gif, or any")
+@app_commands.choices(media=MEDIA_CHOICES)
+async def slash_random(interaction, count: int = DEFAULT_N, media: str = "video"):
+    await deliver(interaction, "random", "feed", count, media, False)
 
 @bot.tree.command(name="sources", description="Health-check every source in parallel")
 async def slash_sources(interaction):
