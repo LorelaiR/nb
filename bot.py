@@ -1032,6 +1032,9 @@ async def slash_rgtags(interaction, fragment: str):
 @app_commands.describe(tags="tags", source="anime (default) / real / auto / site",
                        count="how many (1-10)")
 @app_commands.choices(source=SOURCE_CHOICES)
+async def slash_video(interaction, tags: str, source: str = "anime", count: int = 2):
+    await deliver(interaction, tags, source, count, "video", False)
+
 @bot.tree.command(name="vidtest", description="Diagnose the video pipeline on a tag or URL")
 async def slash_vidtest(interaction, target: str):
     await interaction.response.defer()
@@ -1092,48 +1095,6 @@ async def slash_dbg(interaction, source: str, tags: str = "1girl"):
     except Exception as e:
         return await interaction.followup.send(f"`{source}` raised: `{type(e).__name__}: {e}`")
     await interaction.followup.send(f"**{source}** · `{tags}`\nHTTP {st} · {len(urls)}\n```{snip[:500]}```")
-
-@bot.tree.command(name="vidtest", description="Diagnose the video pipeline on a tag or URL")
-async def slash_vidtest(interaction, target: str):
-    await interaction.response.defer()
-    global MEDIA_MODE
-    MEDIA_MODE = "video"
-    DEAD.pop("eporner", None)
-    urls = [target] if target.startswith("http") else []
-    if not urls:
-        try:
-            urls, _, _ = await fetch_eporner(target, 2)
-        except Exception as e:
-            return await interaction.followup.send(f"search failed: `{type(e).__name__}`")
-    if not urls:
-        return await interaction.followup.send("no url found", ephemeral=True)
-
-    u = urls[0]
-    lines = [f"`{u[:90]}`"]
-    for tag, extra in (("referer", {"Referer": REFERERS["eporner"]}),
-                       ("ref+origin", {"Referer": REFERERS["eporner"],
-                                       "Origin": "https://www.eporner.com"}),
-                       ("bare", {})):
-        try:
-            h = {"Accept": "*/*", "Range": "bytes=0-200000", **extra}
-            r = await asyncio.to_thread(
-                lambda: _sess().get(u, headers=h, timeout=20, stream=True))
-            if r.status_code in (200, 206):
-                buf = b"".join(itertools.islice(r.iter_content(65536), 4))
-                lines.append(f"{tag}: HTTP {r.status_code} · {len(buf)}b · {buf[:12]!r}")
-                if len(buf) > 4096:
-                    out = await asyncio.to_thread(_prep_media, buf, "mp4", 24_000_000, 4)
-                    lines.append(f"  transcode: {[len(b) for b, _ in out]}")
-            else:
-                lines.append(f"{tag}: HTTP {r.status_code}")
-        except Exception as e:
-            lines.append(f"{tag}: `{type(e).__name__}: {str(e)[:60]}`")
-    try:
-        out = await asyncio.to_thread(_prep_url, u, 24_000_000, 4, REFERERS["eporner"])
-        lines.append(f"ffmpeg-url: {'ok ' + str([len(b) for b, _ in out]) if out else 'None'}")
-    except Exception as e:
-        lines.append(f"ffmpeg-url: `{type(e).__name__}`")
-    await interaction.followup.send("```\n" + "\n".join(lines)[:1800] + "```")
 
 @bot.tree.command(name="tags", description="Look up a tag and its post count")
 async def slash_tags(interaction, fragment: str = ""):
