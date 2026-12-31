@@ -1,7 +1,7 @@
 # ══════════════════════════════════════════════════════════════
 #  Booru bot — GitHub Actions build
 # ══════════════════════════════════════════════════════════════
-import io, os, re, glob, json, math, random, shutil, asyncio, tempfile, threading, time, traceback, subprocess, itertools
+import io, os, re, glob, json, math, random, shutil, asyncio, tempfile, threading, time, traceback, subprocess, itertools, uuid
 import discord
 from discord import app_commands
 from discord.ext import commands
@@ -77,7 +77,7 @@ async def head_get(url, nbytes, referer=None, timeout=25):
     return await asyncio.to_thread(_sync_head, url, nbytes, referer, timeout)
 
 _SEM = asyncio.Semaphore(SEM_N)
-_RG_SEM = asyncio.Semaphore(3)
+_RG_SEM = asyncio.Semaphore(2)
 DEAD = {}
 SOFT = {"redgifs", "eporner", "reddit"}
 
@@ -264,12 +264,11 @@ def _ep_make(vid, limit, trim):
         try: payload = json.loads(x.text)
         except Exception: payload = {}
         if _cands(payload): break
+    try: want = float((payload.get("video") or {}).get("duration") or 0)
+    except Exception: want = 0.0
     cands = _cands(payload)
     if not want: cands = list(reversed(cands))
     if not cands: return None, f"no src · keys={sorted(payload)[:8]}"
-
-    try: want = float((payload.get("video") or {}).get("duration") or 0)
-    except Exception: want = 0.0
 
     with tempfile.TemporaryDirectory() as td:
         f = os.path.join(td, "in.mp4")
@@ -386,10 +385,14 @@ async def _wrap(site, tags, limit):
         try:
             for post in json.loads(txt).get("data", []):
                 for f in ("high_res_file", "low_res_file"):
-                    u = (post.get(f) or {}).get("url")
-                    if u and kind(u) in ("image", "video", "animated"):
-                        urls.append(u)
-                        break
+            u = (post.get(f) or {}).get("url")
+            if u and kind(u) in ("image", "video", "animated"):
+                urls.append(u)
+                break
+        else:
+            u = post.get("file_url") or post.get("sample_url") or post.get("preview_url")
+            if u and kind(u) in ("image", "video", "animated"):
+                urls.append(u)
         except Exception:
             pass
         if urls:
@@ -410,6 +413,7 @@ async def fetch_paheal(tags, limit):
 
 # ───────── redgifs ─────────
 _rg = {"t": None, "exp": 0.0}
+RG_DEVICE = str(uuid.uuid4())
 RG_DROP = {"1girl", "1boy", "2girls", "2boys", "multiple_girls", "solo_focus",
            "rating:explicit", "rating:questionable", "rating:safe",
            "sort:score", "order:random", "sort:random", "order:score"}
@@ -417,7 +421,8 @@ RG_DROP = {"1girl", "1boy", "2girls", "2boys", "multiple_girls", "solo_focus",
 async def _rg_token():
     if _rg["t"] and time.time() < _rg["exp"]:
         return _rg["t"]
-    st, txt = await api("https://api.redgifs.com/v2/auth/temporary", None,
+    st, txt = await api("https://api.redgifs.com/v2/auth/temporary",
+                        {"device_id": RG_DEVICE},
                         {"User-Agent": UA_BOT, "Referer": REFERERS["redgifs"]})
     tok = json.loads(txt).get("token")
     if not tok: raise RuntimeError("redgifs token refused")
@@ -478,7 +483,7 @@ async def fetch_redgifs(tags, limit):
             try:
                 async with _RG_SEM:
                     st, txt = await api_r("https://api.redgifs.com/v2/gifs/search",
-                                          {"search_text": q, "count": 100,
+                                          {"search_text": q, "count": 60, "device_id": RG_DEVICE,
                                            "order": order, "page": page},
                                           hdr, timeout=20)
             except Exception:
@@ -498,7 +503,7 @@ async def fetch_redgifs(tags, limit):
         return strong, loose
 
     terms = list(dict.fromkeys(qparts))[:2]
-    jobs = [sweep(t, o, random.sample(range(1, 16), 3))
+    jobs = [sweep(t, o, random.sample(range(1, 31), 2))
             for t in terms for o in ("latest", "trending")]
     strong, loose = [], []
     for res in await asyncio.gather(*jobs, return_exceptions=True):
@@ -637,7 +642,8 @@ async def fetch_rguser(tags, limit):
     for order in (random.choice(["top", "latest", "trending"]), "top"):
         try:
             st, txt = await api(f"https://api.redgifs.com/v2/users/{name}/search",
-                                {"count": n, "order": order, "page": 1}, hdr, timeout=20)
+                            {"count": n, "order": order, "page": 1, "device_id": RG_DEVICE},
+                            hdr, timeout=20)
         except Exception as e:
             txt = f"failed: {type(e).__name__}"; continue
         try: urls = pick(json.loads(txt))
@@ -647,7 +653,8 @@ async def fetch_rguser(tags, limit):
     if not urls:
         try:
             st, txt = await api("https://api.redgifs.com/v2/gifs/search",
-                                {"search_text": name, "count": 100, "order": "top", "page": 1},
+                                {"search_text": name, "count": 100, "order": "top", "page": 1,
+                                 "device_id": RG_DEVICE},
                                 hdr, timeout=20)
             urls = pick(json.loads(txt))
         except Exception: pass
@@ -666,9 +673,10 @@ async def fetch_rgfeed(tags, limit):
     async def one(order, page):
         try:
             async with _RG_SEM:
-                st, txt = await api_r("https://api.redgifs.com/v2/gifs/search",
-                                      {"count": 80, "order": order, "page": page},
-                                      hdr, timeout=20)
+                    st, txt = await api_r("https://api.redgifs.com/v2/gifs/search",
+                                          {"count": 80, "order": order, "page": page,
+                                           "device_id": RG_DEVICE},
+                                          hdr, timeout=20)
         except Exception:
             return []
         got = []
