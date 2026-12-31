@@ -164,6 +164,18 @@ def _prep_url(url, limit, trim, referer):
 
 EP_XHR = "https://www.eporner.com/xhr/video/{vid}"
 
+def _find_src(node):
+    if isinstance(node, str): return node if node.startswith("http") else None
+    if isinstance(node, dict):
+        for v in node.values():
+            r = _find_src(v)
+            if r: return r
+    if isinstance(node, list):
+        for v in node:
+            r = _find_src(v)
+            if r: return r
+    return None
+
 def _ep_grab(vid, max_bytes):
     s = cffi.Session(impersonate=IMPERSONATE, timeout=25)
     h = {"Referer": "https://www.eporner.com/", "Accept": "*/*"}
@@ -171,18 +183,20 @@ def _ep_grab(vid, max_bytes):
     if emb.status_code != 200: return emb.status_code, b"", f"embed {emb.status_code}"
     m = re.search(r"player\.hash\s*=\s*'([0-9a-f]+)'", emb.text)
     if not m: return 200, b"", "no hash on page"
-    q = {"hash": m.group(1), "domain": "eporner.com", "fallback": "true", "res": "480"}
-    x = s.get(EP_XHR.format(vid=vid), params=q, headers=h)
-    if x.status_code != 200: return x.status_code, b"", f"xhr {x.status_code}"
-    src = None
-    try:
-        node = (json.loads(x.text).get("sources") or {}).get("mp4")
-        if isinstance(node, dict): src = node.get("src")
-        elif isinstance(node, list) and node: src = (node[0] or {}).get("src")
-        elif isinstance(node, str): src = node
-    except Exception:
-        pass
-    if not src: return x.status_code, b"", "no source in xhr"
+    hsh = m.group(1)
+    variants = [{"hash": hsh, "domain": "www.eporner.com", "fallback": "true", "res": "480"},
+                {"hash": hsh, "domain": "eporner.com", "fallback": "true"},
+                {"hash": hsh, "fallback": "true"}]
+    x, src, last = None, None, ""
+    for q in variants:
+        x = s.get(EP_XHR.format(vid=vid), params=q, headers=h)
+        if x.status_code != 200:
+            last = f"xhr {x.status_code}"; continue
+        try: src = _find_src(json.loads(x.text))
+        except Exception: src = None
+        if src: break
+        last = f"no src: {x.text[:200]}"
+    if not src: return (x.status_code if x else 0), b"", (last or "no src")
     r = s.get(src, headers={**h, "Range": f"bytes=0-{max_bytes}"}, stream=True)
     if r.status_code not in (200, 206): return r.status_code, b"", f"mp4 {r.status_code}"
     buf = bytearray()
