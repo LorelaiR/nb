@@ -205,6 +205,63 @@ def _ep_grab(vid, max_bytes):
         if len(buf) >= max_bytes: break
     return r.status_code, bytes(buf), "ok"
 
+def _prep_path(src, limit, trim):
+    if not FFMPEG: return None
+    with tempfile.TemporaryDirectory() as td:
+        pat = os.path.join(td, "p_%02d.mp4")
+        try:
+            subprocess.run(
+                [FFMPEG, "-y", "-loglevel", "error", "-i", src,
+                 "-map", "0:v:0", "-map", "0:a:0?",
+                 "-c:v", "libx264", "-preset", "ultrafast", "-crf", "26",
+                 "-pix_fmt", "yuv420p", "-vf", "scale='min(640,iw)':-2",
+                 "-c:a", "aac", "-b:a", "48k", "-ac", "2",
+                 "-t", str(trim),
+                 "-f", "segment", "-segment_time", str(trim),
+                 "-reset_timestamps", "1", pat],
+                check=True, timeout=180, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except Exception:
+            return None
+        res = []
+        for p in sorted(glob.glob(os.path.join(td, "p_*.mp4"))):
+            with open(p, "rb") as fh: b = fh.read()
+            if b and len(b) <= limit: res.append((b, "mp4"))
+        return res or None
+
+def _ep_make(vid, limit, trim):
+    s = cffi.Session(impersonate=IMPERSONATE, timeout=45)
+    h = {"Referer": "https://www.eporner.com/", "Accept": "*/*"}
+    emb = s.get(f"https://www.eporner.com/embed/{vid}/", headers=h)
+    if emb.status_code != 200: return None, f"embed {emb.status_code}"
+    m = re.search(r"player\.hash\s*=\s*'([0-9a-f]+)'", emb.text)
+    if not m: return None, "no hash"
+    hsh = m.group(1)
+    src = None
+    for q in ({"hash": hsh, "domain": "www.eporner.com", "fallback": "true", "res": "240"},
+              {"hash": hsh, "domain": "www.eporner.com", "fallback": "true", "res": "360"},
+              {"hash": hsh, "fallback": "true"}):
+        x = s.get(EP_XHR.format(vid=vid), params=q, headers=h)
+        if x.status_code != 200: continue
+        try: src = _find_src(json.loads(x.text))
+        except Exception: src = None
+        if src: break
+    if not src: return None, "no src"
+
+    with tempfile.TemporaryDirectory() as td:
+        f = os.path.join(td, "in.mp4")
+        try:
+            r = s.get(src, headers=h, stream=True)
+            if r.status_code not in (200, 206): return None, f"mp4 {r.status_code}"
+            with open(f, "wb") as out:
+                for chunk in r.iter_content(262144):
+                    out.write(chunk)
+        except Exception as e:
+            return None, f"dl {type(e).__name__}"
+        size = os.path.getsize(f)
+        if size < 50_000: return None, f"short {size}"
+        if size > 400_000_000: return None, f"huge {size}"
+        return _prep_path(f, limit, trim), f"ok {size}b"
+
 # ───────── parsing ─────────
 URL_RE    = re.compile(r'(?:file_url|large_file_url|file_url_large)"\s*[:=]\s*"(https?:[\\/]+[^"]+)"')
 SAMPLE_RE = re.compile(r'"sample_url"\s*:\s*"(https?:[\\/]+[^"]+)"')
@@ -802,12 +859,7 @@ async def _fetch_media(name, u, limit):
     for ref in (REFERERS.get(name), None):
         if name == "eporner" and kind(u) == "video":
             vid = u.rsplit("/", 1)[-1].split(".")[0]
-            try:
-                code, data, why = await asyncio.to_thread(_ep_grab, vid, CLIP_TRIM * 200_000)
-            except Exception:
-                continue
-            if not data: continue
-            out = await asyncio.to_thread(_ep_video, data, limit)
+            out, why = await asyncio.to_thread(_ep_make, vid, limit, CLIP_TRIM)
             if out: return out
             continue
         try: code, data = await get_bytes(u, ref)
@@ -1064,17 +1116,11 @@ async def slash_vidtest(interaction, target: str):
         return await interaction.followup.send("no url found", ephemeral=True)
     u = urls[0]
     vid = u.rsplit("/", 1)[-1].split(".")[0]
-    lines = [f"`{u[:80]}`", f"vid `{vid}`"]
-    try:
-        code, data, why = await asyncio.to_thread(_ep_grab, vid, 400_000)
-        lines.append(f"grab: {why} · HTTP {code} · {len(data)}b")
-        if data:
-            lines.append(f"head {data[:12]!r}")
-            out = await asyncio.to_thread(_prep_media, data, "mp4", 24_000_000, 4)
-            lines.append(f"transcode: {[len(b) for b, _ in out]}")
-    except Exception as e:
-        lines.append(f"grab: `{type(e).__name__}: {str(e)[:60]}`")
-    await interaction.followup.send("```\n" + "\n".join(lines)[:1800] + "```")
+    out, why = await asyncio.to_thread(_ep_make, vid, 24_000_000, 20)
+    if out:
+        await interaction.followup.send(f"`{vid}` · {why} · sizes {[len(b) for b, _ in out]}")
+    else:
+        await interaction.followup.send(f"`{vid}` · failed: {why}")
 
 @bot.tree.command(name="sources", description="Health-check every source in parallel")
 async def slash_sources(interaction):
