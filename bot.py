@@ -176,6 +176,25 @@ def _find_src(node):
             if r: return r
     return None
 
+def _cands(payload):
+    out = []
+    srcs = payload.get("sources") or {}
+    for key in ("mp4", "h264", "webm"):
+        node = srcs.get(key)
+        items = node if isinstance(node, list) else ([node] if isinstance(node, dict) else [])
+        for it in items:
+            if not isinstance(it, dict): continue
+            u = it.get("src") or it.get("url")
+            if not u: continue
+            try: r = int(it.get("res") or 0)
+            except Exception: r = 0
+            out.append((r, u))
+    if not out:
+        u = _find_src(srcs)
+        if u: out.append((0, u))
+    out.sort(key=lambda x: (x[0] if x[0] >= 240 else 10000, x[0]))
+    return out[:3]
+
 def _ep_grab(vid, max_bytes):
     s = cffi.Session(impersonate=IMPERSONATE, timeout=25)
     h = {"Referer": "https://www.eporner.com/", "Accept": "*/*"}
@@ -236,31 +255,41 @@ def _ep_make(vid, limit, trim):
     m = re.search(r"player\.hash\s*=\s*'([0-9a-f]+)'", emb.text)
     if not m: return None, "no hash"
     hsh = m.group(1)
-    src = None
+    payload = {}
     for q in ({"hash": hsh, "domain": "www.eporner.com", "fallback": "true", "res": "240"},
               {"hash": hsh, "domain": "www.eporner.com", "fallback": "true", "res": "360"},
               {"hash": hsh, "fallback": "true"}):
         x = s.get(EP_XHR.format(vid=vid), params=q, headers=h)
         if x.status_code != 200: continue
-        try: src = _find_src(json.loads(x.text))
-        except Exception: src = None
-        if src: break
-    if not src: return None, "no src"
+        try: payload = json.loads(x.text)
+        except Exception: payload = {}
+        if _cands(payload): break
+    cands = _cands(payload)
+    if not cands: return None, f"no src · keys={sorted(payload)[:8]}"
+
+    try: want = float((payload.get("video") or {}).get("duration") or 0)
+    except Exception: want = 0.0
 
     with tempfile.TemporaryDirectory() as td:
         f = os.path.join(td, "in.mp4")
-        try:
-            r = s.get(src, headers=h, stream=True)
-            if r.status_code not in (200, 206): return None, f"mp4 {r.status_code}"
-            with open(f, "wb") as out:
-                for chunk in r.iter_content(262144):
-                    out.write(chunk)
-        except Exception as e:
-            return None, f"dl {type(e).__name__}"
-        size = os.path.getsize(f)
-        if size < 50_000: return None, f"short {size}"
-        if size > 400_000_000: return None, f"huge {size}"
-        return _prep_path(f, limit, trim), f"ok {size}b"
+        for res, src in cands:
+            try:
+                r = s.get(src, headers=h, stream=True)
+                if r.status_code not in (200, 206): continue
+                with open(f, "wb") as out:
+                    for chunk in r.iter_content(262144):
+                        out.write(chunk)
+            except Exception:
+                continue
+            size = os.path.getsize(f)
+            got = _probe(f)
+            if want and got and got < want * 0.5:
+                continue
+            if size < 50_000: continue
+            if size > 400_000_000: return None, f"huge {size}"
+            out = _prep_path(f, limit, trim)
+            if out: return out, f"ok {size}b res={res} dur={got:.0f}/{want:.0f}"
+        return None, f"all {len(cands)} candidates rejected (want {want:.0f}s)"
 
 # ───────── parsing ─────────
 URL_RE    = re.compile(r'(?:file_url|large_file_url|file_url_large)"\s*[:=]\s*"(https?:[\\/]+[^"]+)"')
