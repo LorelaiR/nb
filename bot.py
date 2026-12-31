@@ -162,6 +162,35 @@ def _prep_url(url, limit, trim, referer):
             if b and len(b) <= limit: res.append((b, "mp4"))
         return res or None
 
+EP_XHR = "https://www.eporner.com/xhr/video/{vid}"
+
+def _ep_grab(vid, max_bytes):
+    s = cffi.Session(impersonate=IMPERSONATE, timeout=25)
+    h = {"Referer": "https://www.eporner.com/", "Accept": "*/*"}
+    emb = s.get(f"https://www.eporner.com/embed/{vid}/", headers=h)
+    if emb.status_code != 200: return emb.status_code, b"", f"embed {emb.status_code}"
+    m = re.search(r"player\.hash\s*=\s*'([0-9a-f]+)'", emb.text)
+    if not m: return 200, b"", "no hash on page"
+    q = {"hash": m.group(1), "domain": "eporner.com", "fallback": "true", "res": "480"}
+    x = s.get(EP_XHR.format(vid=vid), params=q, headers=h)
+    if x.status_code != 200: return x.status_code, b"", f"xhr {x.status_code}"
+    src = None
+    try:
+        node = (json.loads(x.text).get("sources") or {}).get("mp4")
+        if isinstance(node, dict): src = node.get("src")
+        elif isinstance(node, list) and node: src = (node[0] or {}).get("src")
+        elif isinstance(node, str): src = node
+    except Exception:
+        pass
+    if not src: return x.status_code, b"", "no source in xhr"
+    r = s.get(src, headers={**h, "Range": f"bytes=0-{max_bytes}"}, stream=True)
+    if r.status_code not in (200, 206): return r.status_code, b"", f"mp4 {r.status_code}"
+    buf = bytearray()
+    for chunk in r.iter_content(262144):
+        buf.extend(chunk)
+        if len(buf) >= max_bytes: break
+    return r.status_code, bytes(buf), "ok"
+
 # ───────── parsing ─────────
 URL_RE    = re.compile(r'(?:file_url|large_file_url|file_url_large)"\s*[:=]\s*"(https?:[\\/]+[^"]+)"')
 SAMPLE_RE = re.compile(r'"sample_url"\s*:\s*"(https?:[\\/]+[^"]+)"')
@@ -758,12 +787,13 @@ async def total_count(source, tags):
 async def _fetch_media(name, u, limit):
     for ref in (REFERERS.get(name), None):
         if name == "eporner" and kind(u) == "video":
-            try: code, data = await head_get(u, CLIP_TRIM * 200_000, ref)
-            except Exception: continue
-            if code not in (200, 206) or not data: continue
+            vid = u.rsplit("/", 1)[-1].split(".")[0]
+            try:
+                code, data, why = await asyncio.to_thread(_ep_grab, vid, CLIP_TRIM * 200_000)
+            except Exception:
+                continue
+            if not data: continue
             out = await asyncio.to_thread(_ep_video, data, limit)
-            if out: return out
-            out = await asyncio.to_thread(_prep_url, u, limit, CLIP_TRIM, ref)
             if out: return out
             continue
         try: code, data = await get_bytes(u, ref)
@@ -1002,8 +1032,32 @@ async def slash_rgtags(interaction, fragment: str):
 @app_commands.describe(tags="tags", source="anime (default) / real / auto / site",
                        count="how many (1-10)")
 @app_commands.choices(source=SOURCE_CHOICES)
-async def slash_video(interaction, tags: str, source: str = "anime", count: int = 2):
-    await deliver(interaction, tags, source, count, "video", False)
+@bot.tree.command(name="vidtest", description="Diagnose the video pipeline on a tag or URL")
+async def slash_vidtest(interaction, target: str):
+    await interaction.response.defer()
+    global MEDIA_MODE
+    MEDIA_MODE = "video"
+    DEAD.pop("eporner", None)
+    urls = [target] if target.startswith("http") else []
+    if not urls:
+        try: urls, _, _ = await fetch_eporner(target, 2)
+        except Exception as e:
+            return await interaction.followup.send(f"search failed: `{type(e).__name__}`")
+    if not urls:
+        return await interaction.followup.send("no url found", ephemeral=True)
+    u = urls[0]
+    vid = u.rsplit("/", 1)[-1].split(".")[0]
+    lines = [f"`{u[:80]}`", f"vid `{vid}`"]
+    try:
+        code, data, why = await asyncio.to_thread(_ep_grab, vid, 400_000)
+        lines.append(f"grab: {why} · HTTP {code} · {len(data)}b")
+        if data:
+            lines.append(f"head {data[:12]!r}")
+            out = await asyncio.to_thread(_prep_media, data, "mp4", 24_000_000, 4)
+            lines.append(f"transcode: {[len(b) for b, _ in out]}")
+    except Exception as e:
+        lines.append(f"grab: `{type(e).__name__}: {str(e)[:60]}`")
+    await interaction.followup.send("```\n" + "\n".join(lines)[:1800] + "```")
 
 @bot.tree.command(name="sources", description="Health-check every source in parallel")
 async def slash_sources(interaction):
