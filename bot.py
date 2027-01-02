@@ -764,8 +764,8 @@ PLAN = {
     "real":  [("redgifs", ""), ("realbooru", ""), ("eporner", ""),
               ("pornpics", ""), ("coomer", ""), ("reddit", "")],
     "feed":  [("rgfeed", "")],
-    "artist": [("r34", "artist:{name}"), ("paheal", "artist:{name}"),
-               ("rguser", ""), ("coomer", ""), ("danbooru", "artist:{name}")],
+    "artist": [("rguser", ""), ("r34", "artist:{name}"), ("paheal", "artist:{name}"),
+               ("coomer", "")],
 }
 REAL_SITES = {"realbooru", "redgifs", "rgfeed", "eporner", "pornpics", "coomer", "rguser", "reddit"}
 
@@ -962,6 +962,7 @@ async def collect(source, tags, count, media, limit, links=False):
     has_r = any(w.lower().startswith("r/") for w in tags.split())
     for name, extra in plan:
         if has_r and name == "redgifs": continue
+            if name == "eporner" and media == "video" and source != "eporner": continue
         if DEAD.get(name, 0) > time.time(): continue
         q = extra.format(name=tags) if extra else tags
         try: urls, st, snip = await SOURCES[name](q, POOL)
