@@ -27,4 +27,6 @@ jobs:
       - name: run
         env:
           TOKEN: ${{ secrets.TOKEN }}
+          FEED_CHANNEL: "1184532214883917824"
+          FEED_TAGS: "tw:scruppy97"
         run: python bot.py
