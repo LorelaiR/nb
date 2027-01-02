@@ -1,7 +1,7 @@
 # ══════════════════════════════════════════════════════════════
 #  Booru bot — GitHub Actions build
 # ══════════════════════════════════════════════════════════════
-import io, os, re, glob, json, math, random, shutil, asyncio, tempfile, threading, time, traceback, subprocess, itertools, uuid
+import io, os, re, glob, json, math, random, shutil, asyncio, tempfile, threading, time, traceback, subprocess, itertools, uuid, hashlib
 import discord
 from discord import app_commands
 from discord.ext import commands
@@ -20,6 +20,10 @@ SEM_N       = 4      # parallel media downloads
 DEAD_TTL    = 60     # seconds a failing source stays benched
 BUDGET      = 70     # seconds before a search gives up
 CLIP_TRIM   = 60     # seconds kept from long videos
+FEED_CHANNEL = int(os.environ.get("FEED_CHANNEL") or 0)
+FEED_TAGS    = [t.strip() for t in (os.environ.get("FEED_TAGS") or "").split(",") if t.strip()]
+FEED_EVERY   = 900
+FEED_COUNT   = 3
 # ══════════════════════════════════════════════════════════════
 
 IMPERSONATE = "chrome"
@@ -335,6 +339,7 @@ REFERERS.update({"redgifs": "https://www.redgifs.com/", "reddit": "https://www.r
                  "coomer": "https://coomer.su/", "danbooru": "https://danbooru.donmai.us/",
                  "e621": "https://e621.net/", "r34": "https://rule34.xxx/",
                  "realbooru": "https://realbooru.com/",
+                 "tw": "https://twitter.com/",
                  "paheal": "https://rule34.paheal.net/"})
 
 async def _dapi(name, tags, limit):
@@ -699,6 +704,36 @@ async def fetch_rgfeed(tags, limit):
     random.shuffle(out)
     return out[:limit], 200, f"feed ({len(out)})"
 
+TW_HOSTS = ["https://syndication.twitter.com/srv/timeline-profile/screen-name/{u}",
+            "https://cdn.syndication.twimg.com/timeline/profile?screen_name={u}"]
+TW_MEDIA = re.compile(r'https://pbs\.twimg\.com/(?:media|ext_tw_video_thumb)/[A-Za-z0-9_\-]+\.(?:jpg|png|webp)')
+TW_VID = re.compile(r'https://video\.twimg\.com/[^"\\ ]+?\.mp4')
+
+async def fetch_tw(tags, limit):
+    name = (tags.split() or [""])[0].lstrip("@").strip()
+    if not name: return [], 200, "needs a username"
+    hdr = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                         "(KHTML, like Gecko) Chrome/124.0 Safari/537.36",
+           "Referer": "https://twitter.com/"}
+    st, txt, err = 0, "", ""
+    for host in TW_HOSTS:
+        url = host.format(u=name) if "{u}" in host else host + name
+        try:
+            st, txt = await api_r(url, None, hdr, timeout=20)
+        except Exception as e:
+            err = type(e).__name__; continue
+        if st == 200 and len(txt) > 2000: break
+    urls, seen = [], set()
+    for rx in (TW_VID, TW_MEDIA):
+        for m in rx.finditer(txt):
+            u = re.sub(r"\?name=\w+$", "?name=orig", m.group(0).replace("\\/", "/"))
+            if u not in seen:
+                seen.add(u); urls.append(u)
+    if not urls:
+        return [], st, (txt[:300] if txt else f"all hosts failed: {err}")
+    random.shuffle(urls)
+    return urls[:limit], 200, f"tw {name}"
+
 # ───────── pornpics (galleries by keyword) ─────────
 async def fetch_pornpics(tags, limit):
     q = " ".join(w.replace("_", " ") for w in tags.split() if w not in RG_DROP).strip()
@@ -764,8 +799,8 @@ PLAN = {
     "real":  [("redgifs", ""), ("realbooru", ""), ("eporner", ""),
               ("pornpics", ""), ("coomer", ""), ("reddit", "")],
     "feed":  [("rgfeed", "")],
-    "artist": [("rguser", ""), ("r34", "artist:{name}"), ("paheal", "artist:{name}"),
-               ("coomer", "")],
+    "artist": [("tw", ""), ("rguser", ""), ("r34", "artist:{name}"),
+               ("paheal", "artist:{name}"), ("coomer", "")],
 }
 REAL_SITES = {"realbooru", "redgifs", "rgfeed", "eporner", "pornpics", "coomer", "rguser", "reddit"}
 
@@ -962,7 +997,7 @@ async def collect(source, tags, count, media, limit, links=False):
     has_r = any(w.lower().startswith("r/") for w in tags.split())
     for name, extra in plan:
         if has_r and name == "redgifs": continue
-            if name == "eporner" and media == "video" and source != "eporner": continue
+        if name == "eporner" and media == "video" and source != "eporner": continue
         if DEAD.get(name, 0) > time.time(): continue
         q = extra.format(name=tags) if extra else tags
         try: urls, st, snip = await SOURCES[name](q, POOL)
@@ -1063,6 +1098,46 @@ async def deliver(interaction, tags, source, count, media, links):
         head += "\n⚠ video fetch failed"
     await safe_send(interaction, head, files or None)
 
+FEED_SEEN, FEED_ORDER, _FEED_STARTED, _FEED_RR = set(), [], False, {"i": 0}
+
+def _feed_src(tag):
+    low = tag.lower()
+    for p, s in (("tw:", "tw"), ("r34:", "r34"), ("rg:", "rguser"), ("coomer:", "coomer")):
+        if low.startswith(p): return s, tag[len(p):]
+    return "artist", tag
+
+def _feed_key(b):
+    k = hashlib.md5(b[:65536]).hexdigest()
+    if k in FEED_SEEN: return None
+    FEED_SEEN.add(k); FEED_ORDER.append(k)
+    if len(FEED_ORDER) > 600: FEED_SEEN.discard(FEED_ORDER.pop(0))
+    return k
+
+async def _feed_once(ch):
+    if not FEED_TAGS:
+        src, q = "feed", "random"
+    else:
+        _FEED_RR["i"] = (_FEED_RR["i"] + 1) % len(FEED_TAGS)
+        src, q = _feed_src(FEED_TAGS[_FEED_RR["i"]])
+    files, links, found, tried, st, snip, used = await asyncio.wait_for(
+        collect(src, q, FEED_COUNT, "any", 10_485_760), timeout=BUDGET)
+    fresh = [f for f in files if _feed_key(f.fp.getvalue())]
+    if fresh:
+        await ch.send(f"`{q}` · {used}", files=fresh)
+    elif links:
+        await ch.send(f"`{q}` · {used}\n" + "\n".join(links[:FEED_COUNT]))
+
+async def feed_loop():
+    await bot.wait_until_ready()
+    ch = bot.get_channel(FEED_CHANNEL)
+    if ch is None:
+        print("feed: channel not found"); return
+    print(f"feed: -> #{ch.name} every {FEED_EVERY}s")
+    while not bot.is_closed():
+        try: await _feed_once(ch)
+        except Exception as e: print("feed error:", type(e).__name__, e)
+        await asyncio.sleep(FEED_EVERY)
+
 HELP_FIELDS = [
 ("1. Core idea", "Tags are exact labels. Space = AND. 3-4 tags is the sweet spot."),
 ("2. Syntax", "`tag tag` all match · `-tag` exclude · `namespace:value` metatag"),
@@ -1114,6 +1189,10 @@ async def on_ready():
             bot.synced.add(g.id)
         except Exception as e: print(f"  sync FAILED: {e}")
     if len(TAG_INDEX) < 500: asyncio.create_task(load_tags())
+    global _FEED_STARTED
+    if FEED_CHANNEL and not _FEED_STARTED:
+        _FEED_STARTED = True
+        asyncio.create_task(feed_loop())
 
 SOURCE_CHOICES = [
     app_commands.Choice(name="auto", value="auto"),
