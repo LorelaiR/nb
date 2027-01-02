@@ -764,6 +764,8 @@ PLAN = {
     "real":  [("redgifs", ""), ("realbooru", ""), ("eporner", ""),
               ("pornpics", ""), ("coomer", ""), ("reddit", "")],
     "feed":  [("rgfeed", "")],
+    "artist": [("r34", "artist:{name}"), ("paheal", "artist:{name}"),
+               ("rguser", ""), ("coomer", ""), ("danbooru", "artist:{name}")],
 }
 REAL_SITES = {"realbooru", "redgifs", "rgfeed", "eporner", "pornpics", "coomer", "rguser", "reddit"}
 
@@ -961,7 +963,7 @@ async def collect(source, tags, count, media, limit, links=False):
     for name, extra in plan:
         if has_r and name == "redgifs": continue
         if DEAD.get(name, 0) > time.time(): continue
-        q = (tags + " " + extra).strip() if extra else tags
+        q = extra.format(name=tags) if extra else tags
         try: urls, st, snip = await SOURCES[name](q, POOL)
         except Exception as e:
             DEAD[name] = time.time() + DEAD_TTL
@@ -1200,6 +1202,13 @@ async def slash_vidtest(interaction, target: str):
 @app_commands.choices(media=MEDIA_CHOICES)
 async def slash_random(interaction, count: int = DEFAULT_N, media: str = "video"):
     await deliver(interaction, "random", "feed", count, media, False)
+
+@bot.tree.command(name="artist", description="Find one creator by name")
+@app_commands.describe(name="creator or artist name", count="how many (1-10)",
+                       media="image, video, gif, or any")
+@app_commands.choices(media=MEDIA_CHOICES)
+async def slash_artist(interaction, name: str, count: int = DEFAULT_N, media: str = "any"):
+    await deliver(interaction, name.strip().replace(" ", "_"), "artist", count, media, False)
 
 @bot.tree.command(name="sources", description="Health-check every source in parallel")
 async def slash_sources(interaction):
